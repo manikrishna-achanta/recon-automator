@@ -1,43 +1,33 @@
 # recon-automator
 
-**A pure-Python external reconnaissance framework — and a study in making recon automation reliable where the naive approach fails.**
+**A modular Python framework for the reconnaissance phase of an authorised security assessment.**
 
-> **Engineering question.** Recon tooling looks trivial until it meets the real
-> internet: port-43 WHOIS is blocked or rate-limited, blocking lookup libraries
-> hang forever, and serial scanning is unusably slow. *What does it take to make
-> each recon primitive robust* — degrade gracefully, never hang, and parallelise
-> correctly? This project is the answer, built from scratch in the standard library
-> plus minimal dependencies rather than shelling out to existing tools.
-
-It is scoped to **reconnaissance only** — passive and active information gathering.
-See [Scope & ethics](#scope--ethics).
+recon-automator automates the routine first steps of an external assessment —
+registration lookup, subdomain discovery, port and service discovery, and HTTP
+fingerprinting — and writes every result to text files plus a single HTML report.
+It is scoped to **reconnaissance only**; see [Scope & ethics](#scope--ethics).
 
 ---
 
 ## Modules
 
-| Module | File | What it does | The reliability problem it solves |
-|--------|------|--------------|-----------------------------------|
-| **WHOIS / RDAP** | `whois_lookup.py` | registration data lookup | 4-tier fallback so a blocked port 43 never kills the lookup |
-| **Subdomains** | `subdomain_enum.py` | threaded DNS brute-force | I/O-bound parallelism done right |
-| **Ports** | `port_scanner.py` | TCP connect-scan + banner grab | bounded timeouts, no hangs |
-| **HTTP** | `http_probe.py` | tech/header fingerprinting of live hosts | distinguishes live from dead cleanly |
-| **Report** | `report_gen.py` | consolidated HTML report | — |
+| Module | File | What it does |
+|--------|------|--------------|
+| **WHOIS** | `modules/whois_lookup.py` | Registration lookup with the `python-whois` library; if the library is missing or fails, falls back to a raw WHOIS query (TCP port 43) to `whois.iana.org` |
+| **Subdomains** | `modules/subdomain_enum.py` | DNS brute-force of a wordlist, run in parallel threads |
+| **Ports** | `modules/port_scanner.py` | Multi-threaded TCP connect scan with per-connection timeouts and banner grabbing |
+| **HTTP** | `modules/http_probe.py` | Probes `http://` and `https://` on each host, recording status, title and technology hints from headers and body |
+| **Report** | `modules/report_gen.py` | Consolidated HTML report of all modules |
 
-### The part worth reading: the WHOIS/RDAP fallback chain
-`whois_lookup.py` tries, in order, and stops at the first that works:
-
-1. **RDAP over HTTPS (port 443)** — the modern replacement for WHOIS; bypasses
-   port-43 blocking entirely. TLD-to-registry routing uses the IANA RDAP bootstrap
-   (`data.iana.org/rdap/dns.json`) with a built-in fallback table for ~18 common TLDs.
-2. **`python-whois` library** — wrapped in a hard `SIGALRM` timeout so a blocking
-   call can never hang the run (Linux).
-3. **System `whois` binary** — if present.
-4. **Graceful failure** — a structured "unavailable" result, never a crash.
-
-This chain is the project's actual engineering content: it encodes *why* port-43
-WHOIS is unreliable in production and what to do about it, rather than assuming the
-happy path.
+### Design notes
+- **Threads for I/O-bound work.** DNS lookups and TCP connects spend their time
+  waiting on the network, so `ThreadPoolExecutor` gives large speed-ups without the
+  overhead of separate processes.
+- **Connect scans, not raw packets.** The port scanner completes full TCP handshakes
+  with Python sockets, so it needs no root privileges; the trade-off is that connect
+  scans are easy for the target to log.
+- **Fail soft.** Each module catches its own network errors and still writes an output
+  file, so one failed step does not abort the run.
 
 ---
 
@@ -51,13 +41,11 @@ pip install -r requirements.txt
 python3 recon.py -d example.com --all
 
 # Pick modules
-python3 recon.py -d example.com --whois --subdomains --ports
-python3 recon.py -d example.com --subdomains --wordlist wordlists/subdomains.txt --threads 50
-python3 recon.py -d example.com --ports --ports-range 1-65535 --timeout 2
+python3 recon.py -d example.com --whois --subdomains
+python3 recon.py -d scanme.nmap.org --ports --ports-range 20-100 --http --report
 ```
 
-Results (JSON per module + an HTML report) are written to
-`output/<domain>_<timestamp>/`.
+Results are written to `output/<domain>_<timestamp>/`.
 
 ---
 
@@ -68,9 +56,9 @@ recon-automator/
 ├── recon.py                 # CLI orchestrator
 ├── wordlists/subdomains.txt # default brute-force wordlist
 └── modules/
-    ├── whois_lookup.py      # 4-tier RDAP/WHOIS fallback  ← the interesting part
+    ├── whois_lookup.py      # python-whois with raw port-43 fallback
     ├── subdomain_enum.py    # threaded DNS enumeration
-    ├── port_scanner.py      # threaded TCP connect-scan + banners
+    ├── port_scanner.py      # threaded TCP connect scan + banners
     ├── http_probe.py        # HTTP/HTTPS fingerprinting
     └── report_gen.py        # HTML report
 ```
@@ -79,20 +67,23 @@ recon-automator/
 
 ## Scope & ethics
 
-This is a **reconnaissance** framework. It intentionally does **not** include any
-exploitation, payload-generation, or shell-delivery capability. An earlier private
-build had a reverse-shell payload module; it is deliberately excluded from this
-public repository because (a) the project's scope is information gathering, and
-(b) publishing offensive payload generators invites both automated flagging and
-genuine misuse.
+This is a **reconnaissance** framework. It does not include any exploitation,
+payload-generation or shell-delivery capability.
 
-Use only against assets you own or are explicitly authorised to test. Unauthorised
-scanning may be illegal in your jurisdiction.
+Use it only against assets you own or are explicitly authorised to test.
+`scanme.nmap.org` is provided by the Nmap project for light test scanning.
+Unauthorised scanning may be illegal in your jurisdiction.
 
 ### Known limitations
-- `SIGALRM`-based timeouts are Linux/Unix only (the tool is developed on Kali).
-- Subdomain discovery is brute-force only; no passive/CT-log sources yet.
-- Banner grabbing is best-effort and does not do full service version detection.
+- The WHOIS fallback queries IANA only, which returns the registry referral rather
+  than the registrar's record; there is no RDAP (HTTPS) support yet, so networks
+  that block port 43 limit the fallback.
+- Subdomain discovery is brute-force only; no passive or certificate-transparency
+  sources.
+- The HTTP probe checks the default ports 80 and 443, not other open ports found by
+  the port scan.
+- Banner grabbing is best-effort: services that wait for the client to speak first
+  (such as HTTP) return no banner.
 
 ---
 
